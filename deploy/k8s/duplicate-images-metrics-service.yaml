@@ -1,0 +1,27 @@
+# QUEEMPORIUM-33. NOT APPLIED: the file only lies in the repository, applying goes through the procedure
+# of the infrastructure hub (one plan with diff, check and rollback, and an explicit "yes" of the owner).
+#
+# A separate Service for the metrics port of Deployment/duplicate-images (namespace discord). It is added next to
+# the existing gRPC Service `duplicate-images` (port 50055) and does not change it. The ServiceMonitor selects
+# this Service by its label and scrapes the port named `metrics`.
+#
+# BEFORE APPLYING check the selector against the live pods:
+#   kubectl -n discord get deploy duplicate-images -o jsonpath='{.spec.selector.matchLabels}'
+# and put exactly those labels into spec.selector (below they are an assumption, `app: duplicate-images`).
+# The pods need the image with QUEEMPORIUM-33; the endpoint listens on 9090 by default (METRICS_PORT to change).
+apiVersion: v1
+kind: Service
+metadata:
+  name: duplicate-images-metrics
+  namespace: discord
+  labels:
+    app.kubernetes.io/name: duplicate-images-metrics
+spec:
+  type: ClusterIP
+  selector:
+    app: duplicate-images
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+      protocol: TCP

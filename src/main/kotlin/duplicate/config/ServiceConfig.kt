@@ -5,14 +5,24 @@ import java.util.Properties
 /** Thrown for any problem with the service configuration. The message never contains secret values. */
 class ConfigException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
-/** gRPC server settings. */
-data class ServerConfig(val port: Int = DEFAULT_PORT) {
+/**
+ * gRPC server settings. [metricsPort] is the port of the HTTP `/metrics` endpoint for Prometheus,
+ * [METRICS_DISABLED] (-1) switches the endpoint off; 0 means a free port (tests).
+ */
+data class ServerConfig(val port: Int = DEFAULT_PORT, val metricsPort: Int = DEFAULT_METRICS_PORT) {
   init {
     if (port !in 0..65535) throw ConfigException("Server port should be in 0..65535, got $port")
+    if (metricsPort !in METRICS_DISABLED..65535) {
+      throw ConfigException("Metrics port should be in 0..65535 or $METRICS_DISABLED to disable, got $metricsPort")
+    }
   }
+
+  val metricsEnabled: Boolean get() = metricsPort != METRICS_DISABLED
 
   companion object {
     const val DEFAULT_PORT = 50055
+    const val DEFAULT_METRICS_PORT = 9090
+    const val METRICS_DISABLED = -1
   }
 }
 

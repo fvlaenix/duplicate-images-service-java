@@ -1,6 +1,7 @@
 package com.fvlaenix.duplicate
 
 import duplicate.image.GroupLocks
+import duplicate.metrics.ServiceMetrics
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -11,6 +12,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Test
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class GroupLocksTest {
   @Test
@@ -49,5 +51,26 @@ class GroupLocksTest {
     firstEntered.await()
     locks.withLock("second") { secondDone.complete(Unit) }
     first.await()
+  }
+
+  @Test
+  fun `waiting for the lock is recorded`() = runBlocking {
+    val metrics = ServiceMetrics()
+    val locks = GroupLocks(metrics)
+    val firstEntered = CompletableDeferred<Unit>()
+    val first = async(Dispatchers.Default) {
+      locks.withLock("group") {
+        firstEntered.complete(Unit)
+        delay(200)
+      }
+    }
+    firstEntered.await()
+    locks.withLock("group") { }
+    first.await()
+
+    val timer = metrics.groupLockWait()
+    assertEquals(2L, timer.count())
+    // the second one waited for the first, which held the lock for 200 ms
+    assertTrue(timer.max(java.util.concurrent.TimeUnit.MILLISECONDS) >= 100.0, "max wait was ${timer.max(java.util.concurrent.TimeUnit.MILLISECONDS)} ms")
   }
 }

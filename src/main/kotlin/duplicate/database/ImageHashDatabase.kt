@@ -1,5 +1,7 @@
 package duplicate.database
 
+import duplicate.metrics.ServiceMetrics
+import duplicate.metrics.timed
 import duplicate.utils.HashUtils
 import duplicate.utils.ImageUtils.getGray
 import duplicate.utils.IndicesUtils
@@ -56,7 +58,10 @@ object ImageHashTable : Table() {
   }
 }
 
-class ImageHashConnector(private val database: Database) {
+class ImageHashConnector(
+  private val database: Database,
+  private val metrics: ServiceMetrics = ServiceMetrics()
+) {
   companion object {
     var TEST_PIXEL_DISTANCE: Int? = null
     private const val PIXEL_DISTANCE = 24
@@ -161,8 +166,12 @@ class ImageHashConnector(private val database: Database) {
     pixelDistance: Int = REAL_PIXEL_DISTANCE
   ): ReturnResultAddAndCheck {
     val imageHash = image.getHash()
+    metrics.recordHash(imageHash)
+    val sqlTimer = metrics.searchTimer(ServiceMetrics.OPERATION_ADD, ServiceMetrics.PHASE_SQL)
     return transaction(database) {
-      val ids = selectSimilarImageConnected(group, timestamp, image.height, image.width, imageHash, pixelDistance)
+      val ids = sqlTimer.timed {
+        selectSimilarImageConnected(group, timestamp, image.height, image.width, imageHash, pixelDistance)
+      }
       val isAdded = addIfNotExists(id, group, timestamp, image, imageHash)
       return@transaction ReturnResultAddAndCheck(ids, isAdded)
     }
@@ -175,9 +184,20 @@ class ImageHashConnector(private val database: Database) {
     pixelDistance: Int = REAL_PIXEL_DISTANCE
   ): List<Long> {
     val imageHash = image.getHash()
+    metrics.recordHash(imageHash)
+    val sqlTimer = metrics.searchTimer(ServiceMetrics.OPERATION_CHECK, ServiceMetrics.PHASE_SQL)
     return transaction(database) {
-      selectSimilarImageConnected(group, timestamp, image.height, image.width, imageHash, pixelDistance)
+      sqlTimer.timed {
+        selectSimilarImageConnected(group, timestamp, image.height, image.width, imageHash, pixelDistance)
+      }
     }
+  }
+
+  /** Number of images per group, for `duplicate_group_rows`. */
+  fun countByGroup(): Map<String, Long> = transaction(database) {
+    val count = ImageHashTable.id.count()
+    ImageHashTable.slice(ImageHashTable.group, count).selectAll().groupBy(ImageHashTable.group)
+      .associate { it[ImageHashTable.group] to it[count] }
   }
 
   fun deleteById(id: Long): Boolean = transaction(database) {

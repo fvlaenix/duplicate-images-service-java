@@ -38,8 +38,11 @@ LocalStack / MinIO).
 
 ## server
 
-The port is, in this order: environment variable `SERVER_PORT`, property `port` of the server properties,
+The gRPC port is, in this order: environment variable `SERVER_PORT`, property `port` of the server properties,
 the default `50055`.
+
+The port of the HTTP `/metrics` endpoint for Prometheus (see [metrics.md](metrics.md)) is, in this order:
+environment variable `METRICS_PORT`, property `metricsPort`, the default `9090`. `-1` switches the endpoint off.
 
 ## Shutdown
 

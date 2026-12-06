@@ -98,6 +98,26 @@ class ServiceConfigLoaderTest {
   }
 
   @Test
+  fun `metrics port is 9090 by default and is set by the environment or the server properties`() {
+    assertEquals(9090, ServiceConfigLoader.load(emptyMap(), allResources).server.metricsPort)
+    val inResource = resources(
+      "/database.properties" to database, "/comparing.properties" to comparing, "/s3.properties" to s3,
+      "/server.properties" to "metricsPort=9100"
+    )
+    assertEquals(9100, ServiceConfigLoader.load(emptyMap(), inResource).server.metricsPort)
+    assertEquals(9200, ServiceConfigLoader.load(mapOf(ServiceConfigLoader.METRICS_PORT_VARIABLE to "9200"), inResource).server.metricsPort)
+    val off = ServiceConfigLoader.load(mapOf(ServiceConfigLoader.METRICS_PORT_VARIABLE to "-1"), allResources).server
+    assertFalse(off.metricsEnabled)
+    assertTrue(ServerConfig().metricsEnabled)
+    assertFailsWith<ConfigException> { ServerConfig(metricsPort = 70000) }
+    assertFailsWith<ConfigException> { ServerConfig(metricsPort = -2) }
+    val e = assertFailsWith<ConfigException> {
+      ServiceConfigLoader.load(mapOf(ServiceConfigLoader.METRICS_PORT_VARIABLE to "http"), allResources)
+    }
+    assertTrue(e.message!!.contains(ServiceConfigLoader.METRICS_PORT_VARIABLE), e.message)
+  }
+
+  @Test
   fun `invalid port is a config error`() {
     val e = assertFailsWith<ConfigException> {
       ServiceConfigLoader.load(mapOf(ServiceConfigLoader.SERVER_PORT_VARIABLE to "http"), allResources)

@@ -1,0 +1,23 @@
+# QUEEMPORIUM-33. NOT APPLIED, see the note in duplicate-images-metrics-service.yaml.
+#
+# The label `release: prometheus` is what the Prometheus of kube-prometheus-stack (namespace monitoring) selects
+# ServiceMonitors by (the same as the ServiceMonitor `salad-manager` in salad-runner-pilot). The namespace discord has
+# no NetworkPolicy, so nothing stops the scrape.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: duplicate-images
+  namespace: discord
+  labels:
+    release: prometheus
+spec:
+  namespaceSelector:
+    matchNames:
+      - discord
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: duplicate-images-metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s

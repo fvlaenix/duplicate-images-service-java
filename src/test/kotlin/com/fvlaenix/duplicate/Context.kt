@@ -1,10 +1,12 @@
 package com.fvlaenix.duplicate
 
+import duplicate.config.ComparingConfig
 import duplicate.database.ImageHashConnector
 import duplicate.database.ImageHashTable
 import duplicate.database.ImageTable
 import duplicate.image.ComparingMachine
 import duplicate.image.ComparingPictures
+import duplicate.metrics.ServiceMetrics
 import duplicate.s3.S3Storage
 import org.jetbrains.exposed.sql.Database
 import org.jetbrains.exposed.sql.SchemaUtils
@@ -57,12 +59,18 @@ object Context {
     }
   }
 
-  fun <T> withComparingMachine(pictureTolerance: Int = 1, pixelTolerance: Int = 0, body: (ComparingMachine) -> T): T =
+  fun <T> withComparingMachine(
+    pictureTolerance: Int = 1,
+    pixelTolerance: Int = 0,
+    config: ComparingConfig = ComparingConfig(),
+    metrics: ServiceMetrics = ServiceMetrics(),
+    body: (ComparingMachine) -> T
+  ): T =
     withDatabaseContext { database ->
       ComparingPictures.TEST_TOLERANCE = pictureTolerance
       ImageHashConnector.TEST_PIXEL_DISTANCE = pixelTolerance
 
-      val comparingMachine = ComparingMachine(database, S3Storage.getInstance())
+      val comparingMachine = ComparingMachine(database, S3Storage.getInstance(), config, metrics)
 
       return@withDatabaseContext try {
         body(comparingMachine)

@@ -41,6 +41,9 @@ dependencies {
     implementation("org.jetbrains.exposed:exposed-jdbc:$exposedVersion")
     implementation("com.zaxxer:HikariCP:5.1.0")
 
+    // QUEEMPORIUM-33: metrics. 1.12.x runs on Java 8+ (the toolchain is 11); HikariCP 5.1 has a Micrometer tracker built in
+    implementation("io.micrometer:micrometer-registry-prometheus:1.12.13")
+
     implementation("com.amazonaws:aws-java-sdk-s3:1.12.647")
 
     implementation("com.twelvemonkeys.imageio:imageio:3.10.1")

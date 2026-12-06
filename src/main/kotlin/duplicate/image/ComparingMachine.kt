@@ -7,6 +7,8 @@ import duplicate.config.ComparingConfig
 import duplicate.database.DuplicateInfoConnector
 import duplicate.database.ImageConnector
 import duplicate.database.ImageHashConnector
+import duplicate.metrics.ServiceMetrics
+import duplicate.metrics.timed
 import duplicate.s3.S3Storage
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
@@ -16,6 +18,9 @@ import org.jetbrains.exposed.sql.Database
 import org.jetbrains.exposed.sql.transactions.transaction
 import java.awt.image.BufferedImage
 import java.util.*
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Level
 import java.util.logging.Logger
 import javax.imageio.IIOException
@@ -29,7 +34,8 @@ private val LOGGER: Logger = Logger.getLogger(ComparingMachine::class.java.simpl
 class ComparingMachine(
   private val database: Database,
   private val s3Storage: S3Storage,
-  private val config: ComparingConfig = ComparingConfig()
+  private val config: ComparingConfig = ComparingConfig(),
+  private val metrics: ServiceMetrics = ServiceMetrics()
 ) : AutoCloseable {
 
   /** Images bigger than that are scaled down, null means no limit. Can be changed between launches only. */
@@ -41,11 +47,12 @@ class ComparingMachine(
   private val comparingContext = newFixedThreadPoolContext(COMPARING_THREADS, "Comparing machine context")
 
   private val imageConnector = ImageConnector(database)
-  private val imageHashConnector = ImageHashConnector(database)
+  private val imageHashConnector = ImageHashConnector(database, metrics)
   private val duplicateInfoConnector = DuplicateInfoConnector(database)
 
   /** Serializes "search similar + insert" for images of the same group, see [addImageWithCheckSuspend]. */
-  private val groupLocks = GroupLocks()
+  private val groupLocks = GroupLocks(metrics)
+  private val addTransactionTimer = metrics.addTransaction()
 
   companion object {
     private const val COMPARING_THREADS = 16
@@ -63,6 +70,11 @@ class ComparingMachine(
     comparingContext.close()
   }
 
+  /** Reads the current size of every group to `duplicate_group_rows`. Called at start and then once a day. */
+  fun refreshGroupSizes() {
+    metrics.updateGroupRows(imageHashConnector.countByGroup())
+  }
+
   private fun readImage(image: Image): BufferedImage? {
     val byteString = image.content
     val fileName = image.fileName
@@ -71,20 +83,24 @@ class ComparingMachine(
         ImageIO.read(stream)
       }
     } catch (e: IIOException) {
+      metrics.decodeFailures(ServiceMetrics.REASON_IO_EXCEPTION).increment()
       LOGGER.log(Level.SEVERE, "Exception while trying read image with name $fileName", e)
       return null
     }
     if (bufferedImage == null) {
+      metrics.decodeFailures(ServiceMetrics.REASON_UNSUPPORTED_FORMAT).increment()
       LOGGER.log(Level.SEVERE, "Can't read image with data $fileName")
       return null
     }
     val maxWidth = maxWidth
     val maxHeight = maxHeight
     if (maxWidth != null && bufferedImage.width > maxWidth) {
+      metrics.scaled(ServiceMetrics.LIMIT_WIDTH).increment()
       LOGGER.log(Level.WARNING, "Can't read image with incompatible size: width needed: $maxWidth. Found: ${bufferedImage.width}")
       return Thumbnails.of(bufferedImage).width(maxWidth).asBufferedImage()
     }
     if (maxHeight != null && bufferedImage.height > maxHeight) {
+      metrics.scaled(ServiceMetrics.LIMIT_HEIGHT).increment()
       LOGGER.log(Level.WARNING, "Can't read image with incompatible size: height needed: $maxHeight. Found: ${bufferedImage.height}")
       return Thumbnails.of(bufferedImage).height(maxHeight).asBufferedImage()
     }
@@ -103,7 +119,10 @@ class ComparingMachine(
    *     under the per-group lock. If this step fails, the transaction is rolled back and the uploaded object is removed.
    * So a database record never exists without its file in S3 (the opposite, an orphan S3 object, is harmless).
    */
-  suspend fun addImageWithCheckSuspend(request: AddImageRequest): AddImageResponse {
+  suspend fun addImageWithCheckSuspend(request: AddImageRequest): AddImageResponse =
+    metrics.requestTimer(ServiceMetrics.OPERATION_ADD).timed { doAddImage(request) }
+
+  private suspend fun doAddImage(request: AddImageRequest): AddImageResponse {
     LOGGER.log(Level.FINE, "Got addImageRequest: ${request.messageId}-${request.numberInMessage}")
     val image = readImage(request.image) ?: return addImageResponse {
       this.error = "Can't read image with id ${request.messageId}-${request.numberInMessage}"
@@ -137,22 +156,25 @@ class ComparingMachine(
     // can not both miss each other (check-then-insert race). It is released before the slow S3 comparing part.
     val (imageId, added) = try {
       groupLocks.withLock(request.group) {
-        withContext(Dispatchers.IO) {
-          transaction(database) {
-            val id = imageConnector.getId(request.messageId, request.numberInMessage)
-              ?: imageConnector.new(
+        // the wait for the lock is recorded by GroupLocks, this is the time under the lock
+        addTransactionTimer.timed {
+          withContext(Dispatchers.IO) {
+            transaction(database) {
+              val id = imageConnector.getId(request.messageId, request.numberInMessage)
+                ?: imageConnector.new(
+                  group = request.group,
+                  messageId = request.messageId,
+                  numberInMessage = request.numberInMessage,
+                  additionalInfo = request.additionalInfo,
+                  fileName = request.image.fileName
+                )
+              id to imageHashConnector.addImageWithCheck(
+                id = id,
                 group = request.group,
-                messageId = request.messageId,
-                numberInMessage = request.numberInMessage,
-                additionalInfo = request.additionalInfo,
-                fileName = request.image.fileName
+                timestamp = request.timestamp,
+                image = image
               )
-            id to imageHashConnector.addImageWithCheck(
-              id = id,
-              group = request.group,
-              timestamp = request.timestamp,
-              image = image
-            )
+            }
           }
         }
       }
@@ -161,7 +183,7 @@ class ComparingMachine(
       throw e
     }
 
-    val checkResult = checkImageCandidates(image, added.similarIds)
+    val checkResult = checkImageCandidates(image, added.similarIds, ServiceMetrics.OPERATION_ADD)
     withContext(Dispatchers.IO) {
       checkResult.forEach { original ->
         duplicateInfoConnector.add(
@@ -211,12 +233,22 @@ class ComparingMachine(
     val info: CheckImageResponseImagesInfo.CheckImageResponseImageInfo
   )
 
-  private fun findImageById(id: Long): duplicate.image.Image? {
-    // Get metadata from database
-    val metadata = imageConnector.getMetadataById(id) ?: return null
+  /** What one search request spent on the candidates, see [checkImageCandidates]. */
+  private class SearchStats {
+    val s3Downloads = AtomicInteger()
+    val s3Nanos = AtomicLong()
+    val compareNanos = AtomicLong()
+  }
 
+  private fun findImageById(id: Long, stats: SearchStats): duplicate.image.Image? {
+    // Get metadata from database
+    val metadata = imageConnector.getMetadataById(id)
     // Get timestamp from hash table
-    val imageHash = imageHashConnector.getById(id) ?: return null
+    val imageHash = if (metadata != null) imageHashConnector.getById(id) else null
+    if (metadata == null || imageHash == null) {
+      metrics.candidateLoadFailures(ServiceMetrics.CANDIDATE_METADATA_MISSING).increment()
+      return null
+    }
 
     // Build S3 key and fetch image from S3
     val s3Key = s3Storage.generateS3Key(
@@ -227,7 +259,14 @@ class ComparingMachine(
       timestamp = imageHash.timestamp
     )
 
-    val image = s3Storage.getImage(s3Key) ?: return null
+    val s3Start = System.nanoTime()
+    val image = s3Storage.getImage(s3Key)
+    stats.s3Downloads.incrementAndGet()
+    stats.s3Nanos.addAndGet(System.nanoTime() - s3Start)
+    if (image == null) {
+      metrics.candidateLoadFailures(ServiceMetrics.CANDIDATE_S3_UNREADABLE).increment()
+      return null
+    }
 
     // Create complete Image object
     return Image(
@@ -245,17 +284,41 @@ class ComparingMachine(
    * Downloads the candidates from S3 in parallel (at most [CANDIDATES_PARALLELISM] at once, across all requests)
    * and compares them on the CPU pool. Candidates without a file in S3 are skipped with a warning.
    */
-  private suspend fun checkImageCandidates(image: BufferedImage, ids: List<Long>): List<ResultCheck> = coroutineScope {
+  private suspend fun checkImageCandidates(
+    image: BufferedImage,
+    ids: List<Long>,
+    operation: String
+  ): List<ResultCheck> {
+    metrics.candidates(operation).record(ids.size.toDouble())
+    val stats = SearchStats()
+    val result = checkCandidates(image, ids, stats)
+    metrics.found(operation).record(result.size.toDouble())
+    metrics.s3Downloads(operation).record(stats.s3Downloads.get().toDouble())
+    if (ids.isNotEmpty()) {
+      // the s3 and compare phases are summed over the candidates, they run in parallel
+      metrics.searchTimer(operation, ServiceMetrics.PHASE_S3).record(stats.s3Nanos.get(), TimeUnit.NANOSECONDS)
+      metrics.searchTimer(operation, ServiceMetrics.PHASE_COMPARE).record(stats.compareNanos.get(), TimeUnit.NANOSECONDS)
+    }
+    return result
+  }
+
+  private suspend fun checkCandidates(image: BufferedImage, ids: List<Long>, stats: SearchStats): List<ResultCheck> = coroutineScope {
     ids.map { id ->
       async(Dispatchers.IO) {
         candidatesSemaphore.withPermit {
-          val candidate = findImageById(id)
+          val candidate = findImageById(id, stats)
           if (candidate == null) {
             LOGGER.log(Level.WARNING, "Can't load candidate image with id $id (metadata or S3 object is missing), skipping")
             return@withPermit null
           }
-          val checkResult = withContext(comparingContext) { ComparingPictures.comparePictures(candidate.image, image) }
-            ?: return@withPermit null
+          val checkResult = withContext(comparingContext) {
+            val compareStart = System.nanoTime()
+            try {
+              ComparingPictures.comparePictures(candidate.image, image)
+            } finally {
+              stats.compareNanos.addAndGet(System.nanoTime() - compareStart)
+            }
+          } ?: return@withPermit null
           ResultCheck(
             id = candidate.id,
             info = checkImageResponseImageInfo {
@@ -275,11 +338,14 @@ class ComparingMachine(
    */
   fun checkImage(request: CheckImageRequest): CheckImageResponse = runBlocking { checkImageSuspend(request) }
 
-  suspend fun checkImageSuspend(request: CheckImageRequest): CheckImageResponse {
+  suspend fun checkImageSuspend(request: CheckImageRequest): CheckImageResponse =
+    metrics.requestTimer(ServiceMetrics.OPERATION_CHECK).timed { doCheckImage(request) }
+
+  private suspend fun doCheckImage(request: CheckImageRequest): CheckImageResponse {
     LOGGER.log(Level.FINE, "Got CheckImageRequest")
     val image = readImage(request.image) ?: return checkImageResponse { this.error = "Can't read image" }
     val ids = withContext(Dispatchers.IO) { imageHashConnector.imageCheck(request.group, request.timestamp, image) }
-    val result = checkImageCandidates(image, ids)
+    val result = checkImageCandidates(image, ids, ServiceMetrics.OPERATION_CHECK)
     return checkImageResponse {
       this.imageInfo = CheckImageResponseImagesInfo.newBuilder().addAllImages(result.map { it.info }).build()
     }

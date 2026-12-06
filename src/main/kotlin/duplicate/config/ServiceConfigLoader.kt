@@ -21,6 +21,7 @@ import kotlin.io.path.inputStream
  * | server   | `PATH_TO_SERVER_PROPERTIES`   | `/server.properties`   | no       |
  *
  * The server port is `SERVER_PORT` environment variable, then `port` of the server properties, then 50055.
+ * The port of the metrics endpoint is `METRICS_PORT`, then `metricsPort`, then 9090 (-1 switches it off).
  */
 object ServiceConfigLoader {
   private val LOGGER = Logger.getLogger(ServiceConfigLoader::class.java.name)
@@ -30,6 +31,7 @@ object ServiceConfigLoader {
   const val S3_PATH_VARIABLE = "PATH_TO_S3_PROPERTIES"
   const val SERVER_PATH_VARIABLE = "PATH_TO_SERVER_PROPERTIES"
   const val SERVER_PORT_VARIABLE = "SERVER_PORT"
+  const val METRICS_PORT_VARIABLE = "METRICS_PORT"
 
   /** Opens classpath resource by its absolute name (`/database.properties`) or returns null. */
   fun interface ResourceOpener {
@@ -60,7 +62,12 @@ object ServiceConfigLoader {
       it.toIntOrNull() ?: throw ConfigException("Environment variable $SERVER_PORT_VARIABLE should be an integer, got '$it'")
     }
     val port = fromEnv ?: server?.properties?.optionalInt("port", server.source) ?: ServerConfig.DEFAULT_PORT
-    return ServerConfig(port)
+    val metricsFromEnv = env[METRICS_PORT_VARIABLE]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+      it.toIntOrNull() ?: throw ConfigException("Environment variable $METRICS_PORT_VARIABLE should be an integer, got '$it'")
+    }
+    val metricsPort = metricsFromEnv ?: server?.properties?.optionalInt("metricsPort", server.source)
+      ?: ServerConfig.DEFAULT_METRICS_PORT
+    return ServerConfig(port, metricsPort)
   }
 
   private class Loaded(val properties: Properties, val source: String)

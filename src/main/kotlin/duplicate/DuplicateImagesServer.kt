@@ -3,6 +3,8 @@ package duplicate
 import io.grpc.BindableService
 import io.grpc.Server
 import io.grpc.ServerBuilder
+import io.grpc.ServerInterceptor
+import io.grpc.ServerInterceptors
 import java.util.concurrent.TimeUnit
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -14,11 +16,14 @@ import java.util.logging.Logger
 class DuplicateImagesServer(
   port: Int,
   service: BindableService,
-  private val shutdownTimeoutSeconds: Long = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS
+  private val shutdownTimeoutSeconds: Long = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS,
+  interceptors: List<ServerInterceptor> = emptyList()
 ) : AutoCloseable {
   private val logger = Logger.getLogger(DuplicateImagesServer::class.java.name)
 
-  private val server: Server = ServerBuilder.forPort(port).addService(service).build()
+  private val server: Server = ServerBuilder.forPort(port)
+    .addService(ServerInterceptors.intercept(service, interceptors))
+    .build()
 
   /** The port the server listens on (the real one, when it was created with port 0). Available after [start]. */
   val port: Int get() = server.port

@@ -16,7 +16,9 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.net.URL
 import java.util.concurrent.TimeUnit
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
@@ -46,7 +48,7 @@ class ServiceApplicationTest {
   }
 
   private fun config(databaseName: String) = ServiceConfig(
-    server = ServerConfig(port = 0),
+    server = ServerConfig(port = 0, metricsPort = 0),
     database = DatabaseConfig(
       url = "jdbc:h2:mem:$databaseName;DB_CLOSE_DELAY=-1", driver = "org.h2.Driver", user = "test", password = "test",
       maximumPoolSize = 3
@@ -74,6 +76,41 @@ class ServiceApplicationTest {
       assertFailsWith<StatusException> { runBlocking { stub.isAlive(isAliveRequest { }) } }
     } finally {
       channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)
+      application.close()
+    }
+  }
+
+  @Test
+  fun `metrics endpoint of the running service lists jvm, pool, grpc and search metrics`() {
+    val application = ServiceApplication.create(config("app-metrics"))
+    application.start()
+    val channel = channel(application.port)
+    try {
+      runBlocking {
+        DuplicateImagesServiceGrpcKt.DuplicateImagesServiceCoroutineStub(channel).isAlive(isAliveRequest { })
+      }
+      val body = URL("http://localhost:${application.metricsPort}/metrics").readText().replace(",}", "}")
+      listOf(
+        "jvm_memory_used_bytes", "process_uptime_seconds", "hikaricp_connections_active{pool=\"duplicate-images-db\"}",
+        "grpc_server_calls_total{code=\"OK\",method=\"IsAlive\"} 1.0", "duplicate_search_seconds_count",
+        "duplicate_group_rows"
+      ).forEach { assertTrue(body.contains(it), "no '$it' in /metrics:\n$body") }
+    } finally {
+      channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)
+      application.close()
+    }
+    assertFailsWith<java.io.IOException> { URL("http://localhost:${application.metricsPort}/metrics").readText() }
+  }
+
+  @Test
+  fun `metrics endpoint can be switched off`() {
+    val application = ServiceApplication.create(config("app-no-metrics").let {
+      it.copy(server = ServerConfig(port = 0, metricsPort = ServerConfig.METRICS_DISABLED))
+    })
+    try {
+      application.start()
+      assertEquals(null, application.metricsPort)
+    } finally {
       application.close()
     }
   }

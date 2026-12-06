@@ -34,7 +34,8 @@ object S3TestUtils {
       logger.info("Starting LocalStack container...")
 
       localStackContainer = LocalStackContainer(
-        DockerImageName.parse("localstack/localstack:latest")
+        // pinned: newer images (latest) require LOCALSTACK_AUTH_TOKEN
+        DockerImageName.parse("localstack/localstack:3.0")
       ).withServices(LocalStackContainer.Service.S3)
 
       localStackContainer!!.start()

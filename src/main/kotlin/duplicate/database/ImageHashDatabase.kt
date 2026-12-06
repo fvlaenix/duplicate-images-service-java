@@ -174,12 +174,7 @@ class ImageHashConnector(private val database: Database) {
     image: BufferedImage,
     pixelDistance: Int = REAL_PIXEL_DISTANCE
   ): List<Long> {
-    val hashImage = Thumbnails.of(image).height(MAX_HEIGHT).width(MAX_WIDTH).asBufferedImage()
-    val imageHash = (0 until MAX_WIDTH).map { width ->
-      (0 until MAX_HEIGHT).map { height ->
-        hashImage.getRGB(width, height).getGray()
-      }
-    }
+    val imageHash = image.getHash()
     return transaction(database) {
       selectSimilarImageConnected(group, timestamp, image.height, image.width, imageHash, pixelDistance)
     }

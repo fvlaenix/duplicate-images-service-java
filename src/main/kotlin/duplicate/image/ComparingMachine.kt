@@ -8,15 +8,14 @@ import duplicate.database.DuplicateInfoConnector
 import duplicate.database.ImageConnector
 import duplicate.database.ImageHashConnector
 import duplicate.s3.S3Storage
-import kotlinx.coroutines.DelicateCoroutinesApi
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.newFixedThreadPoolContext
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import net.coobird.thumbnailator.Thumbnails
 import org.jetbrains.exposed.sql.Database
+import org.jetbrains.exposed.sql.transactions.transaction
 import java.awt.image.BufferedImage
 import java.util.*
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.logging.Level
 import java.util.logging.Logger
 import javax.imageio.IIOException
@@ -24,7 +23,6 @@ import javax.imageio.ImageIO
 import kotlin.io.path.Path
 import kotlin.io.path.inputStream
 import kotlin.io.path.notExists
-import kotlin.math.min
 
 private val LOGGER: Logger = Logger.getLogger(ComparingMachine::class.java.simpleName)
 
@@ -47,22 +45,33 @@ private val PROPERTIES = ENV_PROPERTIES?.apply { LOGGER.info("Using env properti
 private val WIDTH = PROPERTIES.getProperty("width")?.toInt() ?: throw IllegalStateException("width should exists in properties")
 private val HEIGHT = PROPERTIES.getProperty("height")?.toInt() ?: throw IllegalStateException("height should exists in properties")
 
-class ComparingMachine(database: Database) {
+class ComparingMachine(
+  private val database: Database,
+  private val s3Storage: S3Storage = S3Storage.getInstance()
+) {
 
   private val imageConnector = ImageConnector(database)
   private val imageHashConnector = ImageHashConnector(database)
   private val duplicateInfoConnector = DuplicateInfoConnector(database)
-  private val s3Storage = S3Storage.getInstance()
+
+  /** Serializes "search similar + insert" for images of the same group, see [addImageWithCheckSuspend]. */
+  private val groupLocks = GroupLocks()
 
   companion object {
     // it is const, but you can change it between launches anyway
     val SIZE_MAX_WIDTH: Int? = if (WIDTH <= 0) null else WIDTH
     val SIZE_MAX_HEIGHT: Int? = if (HEIGHT <= 0) null else HEIGHT
 
-    private const val COMPARING_COUNT = 32
+    /**
+     * Max number of candidates being downloaded from S3 (and compared) at the same time,
+     * shared by all in-flight requests. Also bounds the number of decoded candidate images in memory.
+     */
+    private const val CANDIDATES_PARALLELISM = 16
 
     @OptIn(DelicateCoroutinesApi::class)
     val newThreadContext = newFixedThreadPoolContext(16, "Comparing machine context")
+
+    private val candidatesSemaphore = Semaphore(CANDIDATES_PARALLELISM)
 
     init {
       if (SIZE_MAX_WIDTH != null && SIZE_MAX_HEIGHT != null) {
@@ -99,35 +108,24 @@ class ComparingMachine(database: Database) {
     return bufferedImage
   }
 
-  fun addImageWithCheck(request: AddImageRequest): AddImageResponse {
+  /**
+   * Blocking wrapper over [addImageWithCheckSuspend] for callers that are not in a coroutine (mostly tests).
+   */
+  fun addImageWithCheck(request: AddImageRequest): AddImageResponse = runBlocking { addImageWithCheckSuspend(request) }
+
+  /**
+   * Order of operations (see QUEEMPORIUM-19):
+   *  1. the image is uploaded to S3 first; if that fails nothing is written to the database and an error response is returned;
+   *  2. metadata and hash are written to the database in ONE transaction, together with the search of similar images,
+   *     under the per-group lock. If this step fails, the transaction is rolled back and the uploaded object is removed.
+   * So a database record never exists without its file in S3 (the opposite, an orphan S3 object, is harmless).
+   */
+  suspend fun addImageWithCheckSuspend(request: AddImageRequest): AddImageResponse {
     LOGGER.log(Level.FINE, "Got addImageRequest: ${request.messageId}-${request.numberInMessage}")
     val image = readImage(request.image) ?: return addImageResponse {
       this.error = "Can't read image with id ${request.messageId}-${request.numberInMessage}"
     }
 
-    // Store metadata in database (but not the image itself)
-    val imageId = imageConnector.withConnect {
-      val ids = imageConnector.getId(request.messageId, request.numberInMessage)
-      if (ids != null) return@withConnect ids
-
-      imageConnector.new(
-        group = request.group,
-        messageId = request.messageId,
-        numberInMessage = request.numberInMessage,
-        additionalInfo = request.additionalInfo,
-        fileName = request.image.fileName
-      )
-    }
-
-    // Add image hash to database
-    val added = imageHashConnector.addImageWithCheck(
-      id = imageId,
-      group = request.group,
-      timestamp = request.timestamp,
-      image = image
-    )
-
-    // Store the actual image in S3
     val s3Key = s3Storage.generateS3Key(
       group = request.group,
       messageId = request.messageId,
@@ -136,21 +134,60 @@ class ComparingMachine(database: Database) {
       timestamp = request.timestamp
     )
 
-    val success = s3Storage.uploadImage(s3Key, image, s3Storage.getExtension(request.image.fileName))
-    if (!success) {
-      LOGGER.log(Level.WARNING, "Failed to upload image to S3: $s3Key")
-    } else {
+    // Already stored images (e.g. a retried request) have their file from the original add, do not touch it
+    val alreadyStored = withContext(Dispatchers.IO) { imageConnector.getId(request.messageId, request.numberInMessage) != null }
+    val uploaded = !alreadyStored
+    if (uploaded) {
+      val success = withContext(Dispatchers.IO) {
+        s3Storage.uploadImage(s3Key, image, s3Storage.getExtension(request.image.fileName))
+      }
+      if (!success) {
+        LOGGER.log(Level.SEVERE, "Failed to upload image to S3, nothing is written to database: $s3Key")
+        return addImageResponse {
+          this.error = "Can't upload image ${request.messageId}-${request.numberInMessage} to storage"
+        }
+      }
       LOGGER.log(Level.FINE, "Successfully uploaded image to S3: $s3Key")
     }
 
+    // The lock covers "search similar images + insert hash" so that two parallel adds of the same group
+    // can not both miss each other (check-then-insert race). It is released before the slow S3 comparing part.
+    val (imageId, added) = try {
+      groupLocks.withLock(request.group) {
+        withContext(Dispatchers.IO) {
+          transaction(database) {
+            val id = imageConnector.getId(request.messageId, request.numberInMessage)
+              ?: imageConnector.new(
+                group = request.group,
+                messageId = request.messageId,
+                numberInMessage = request.numberInMessage,
+                additionalInfo = request.additionalInfo,
+                fileName = request.image.fileName
+              )
+            id to imageHashConnector.addImageWithCheck(
+              id = id,
+              group = request.group,
+              timestamp = request.timestamp,
+              image = image
+            )
+          }
+        }
+      }
+    } catch (e: Exception) {
+      if (uploaded) compensateUpload(request, s3Key)
+      throw e
+    }
+
     val checkResult = checkImageCandidates(image, added.similarIds)
-    checkResult.forEach { original ->
-      duplicateInfoConnector.add(
-        request.group,
-        original.id,
-        imageId,
-        original.info.level
-      )
+    withContext(Dispatchers.IO) {
+      checkResult.forEach { original ->
+        duplicateInfoConnector.add(
+          request.group,
+          original.id,
+          imageId,
+          original.info.level
+        )
+      }
     }
 
     return addImageResponse {
@@ -158,6 +195,24 @@ class ComparingMachine(database: Database) {
         this.isAdded = added.isAdded
         this.imageInfo = CheckImageResponseImagesInfo.newBuilder().addAllImages(checkResult.map { it.info }).build()
       }
+    }
+  }
+
+  /**
+   * The database part of the add failed after the file was uploaded: remove the file, unless
+   * a concurrent request for the same message has stored its record in the meantime.
+   */
+  private suspend fun compensateUpload(request: AddImageRequest, s3Key: String) = withContext(NonCancellable + Dispatchers.IO) {
+    try {
+      groupLocks.withLock(request.group) {
+        if (imageConnector.getId(request.messageId, request.numberInMessage) == null) {
+          if (!s3Storage.deleteImage(s3Key)) {
+            LOGGER.log(Level.WARNING, "Can't remove orphan object from S3 after failed database write: $s3Key")
+          }
+        }
+      }
+    } catch (e: Exception) {
+      LOGGER.log(Level.WARNING, "Can't compensate failed database write for $s3Key", e)
     }
   }
 
@@ -203,42 +258,44 @@ class ComparingMachine(database: Database) {
     )
   }
 
-  private fun checkImageCandidates(image: BufferedImage, ids: List<Long>): List<ResultCheck> {
-    var it = 0
-    val result = ConcurrentLinkedQueue<ResultCheck>()
-    while (it < ids.size) {
-      val startIndex = it
-      val finishIndex = startIndex + COMPARING_COUNT
-      val subList = ids.subList(startIndex, min(finishIndex, ids.size))
-      val images = subList.mapNotNull { findImageById(it) }
-
-      runBlocking {
-        images.forEach { candidate ->
-          launch(newThreadContext) {
-            val checkResult = ComparingPictures.comparePictures(candidate.image, image)
-            if (checkResult != null) {
-              result.add(ResultCheck(
-                id = candidate.id,
-                info = checkImageResponseImageInfo {
-                  this.messageId = candidate.messageId
-                  this.numberInMessage = candidate.numberInMessage
-                  this.additionalInfo = candidate.additionalInfo
-                  this.level = checkResult
-                }
-              ))
-            }
+  /**
+   * Downloads the candidates from S3 in parallel (at most [CANDIDATES_PARALLELISM] at once, across all requests)
+   * and compares them on the CPU pool. Candidates without a file in S3 are skipped with a warning.
+   */
+  private suspend fun checkImageCandidates(image: BufferedImage, ids: List<Long>): List<ResultCheck> = coroutineScope {
+    ids.map { id ->
+      async(Dispatchers.IO) {
+        candidatesSemaphore.withPermit {
+          val candidate = findImageById(id)
+          if (candidate == null) {
+            LOGGER.log(Level.WARNING, "Can't load candidate image with id $id (metadata or S3 object is missing), skipping")
+            return@withPermit null
           }
+          val checkResult = withContext(newThreadContext) { ComparingPictures.comparePictures(candidate.image, image) }
+            ?: return@withPermit null
+          ResultCheck(
+            id = candidate.id,
+            info = checkImageResponseImageInfo {
+              this.messageId = candidate.messageId
+              this.numberInMessage = candidate.numberInMessage
+              this.additionalInfo = candidate.additionalInfo
+              this.level = checkResult
+            }
+          )
         }
       }
-      it += COMPARING_COUNT
-    }
-    return result.toList()
+    }.awaitAll().filterNotNull()
   }
 
-  fun checkImage(request: CheckImageRequest): CheckImageResponse {
+  /**
+   * Blocking wrapper over [checkImageSuspend] for callers that are not in a coroutine (mostly tests).
+   */
+  fun checkImage(request: CheckImageRequest): CheckImageResponse = runBlocking { checkImageSuspend(request) }
+
+  suspend fun checkImageSuspend(request: CheckImageRequest): CheckImageResponse {
     LOGGER.log(Level.FINE, "Got CheckImageRequest")
     val image = readImage(request.image) ?: return checkImageResponse { this.error = "Can't read image" }
-    val ids = imageHashConnector.imageCheck(request.group, request.timestamp, image)
+    val ids = withContext(Dispatchers.IO) { imageHashConnector.imageCheck(request.group, request.timestamp, image) }
     val result = checkImageCandidates(image, ids)
     return checkImageResponse {
       this.imageInfo = CheckImageResponseImagesInfo.newBuilder().addAllImages(result.map { it.info }).build()

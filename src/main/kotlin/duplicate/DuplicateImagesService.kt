@@ -16,7 +16,7 @@ class DuplicateImagesService(database: Database) : DuplicateImagesServiceGrpcKt.
   private val comparingMachine = ComparingMachine(database)
 
   override suspend fun addImageWithCheck(request: AddImageRequest): AddImageResponse =
-    runCatching { comparingMachine.addImageWithCheck(request) }.getOrElse { throwable ->
+    runCatching { comparingMachine.addImageWithCheckSuspend(request) }.getOrElse { throwable ->
       LOG.log(Level.SEVERE, "Exception on add image with check", throwable)
       addImageResponse { this.error = "Exception on add image with check: ${throwable.localizedMessage}" }
     }
@@ -29,7 +29,7 @@ class DuplicateImagesService(database: Database) : DuplicateImagesServiceGrpcKt.
     }
 
   override suspend fun checkImage(request: CheckImageRequest): CheckImageResponse =
-    runCatching { comparingMachine.checkImage(request) }.getOrElse { throwable ->
+    runCatching { comparingMachine.checkImageSuspend(request) }.getOrElse { throwable ->
       LOG.log(Level.SEVERE, "Exception on check image", throwable)
       checkImageResponse { this.error = "Exception on check image: ${throwable.localizedMessage}" }
     }

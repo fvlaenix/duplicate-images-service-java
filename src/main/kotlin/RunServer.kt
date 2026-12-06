@@ -1,8 +1,11 @@
-import duplicate.DuplicateImagesServer
-import duplicate.database.Connector
+import duplicate.ServiceApplication
+import duplicate.config.ConfigException
+import duplicate.config.ServiceConfig
+import duplicate.config.ServiceConfigLoader
 import java.util.logging.Level
 import java.util.logging.LogManager
 import java.util.logging.Logger
+import kotlin.system.exitProcess
 
 const val LOGGING_PATH = "/logging.properties"
 
@@ -15,13 +18,20 @@ fun main() {
     throw IllegalStateException("Failed while trying to read logs", e)
   }
   val runServerLog = Logger.getLogger(RunServer::class.java.name)
-  val connection = Connector.connection
+
+  // the whole configuration is read here, before anything is started
+  val config: ServiceConfig = try {
+    ServiceConfigLoader.load()
+  } catch (e: ConfigException) {
+    runServerLog.log(Level.SEVERE, "Invalid configuration: ${e.message}")
+    exitProcess(2)
+  }
+
   runServerLog.log(Level.INFO, "Starting server")
-  val server = DuplicateImagesServer(
-    port = 50055,
-    database = connection
-  )
-  server.start()
-  runServerLog.log(Level.INFO, "Started server")
-  server.blockUntilShutdown()
+  val application = ServiceApplication.create(config)
+  // SIGTERM / SIGINT: stop the server, then the pools
+  Runtime.getRuntime().addShutdownHook(Thread({ application.close() }, "shutdown-hook"))
+  application.start()
+  application.blockUntilShutdown()
+  application.close()
 }

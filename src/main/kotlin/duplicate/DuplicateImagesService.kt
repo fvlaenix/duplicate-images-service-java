@@ -5,15 +5,14 @@ import com.fvlaenix.alive.protobuf.IsAliveResponse
 import com.fvlaenix.alive.protobuf.isAliveResponse
 import duplicate.image.ComparingMachine
 import com.fvlaenix.duplicate.protobuf.*
-import org.jetbrains.exposed.sql.Database
 import java.util.logging.Level
 import java.util.logging.Logger
 
 private val LOG = Logger.getLogger(DuplicateImagesService::class.java.name)
 
-class DuplicateImagesService(database: Database) : DuplicateImagesServiceGrpcKt.DuplicateImagesServiceCoroutineImplBase() {
-
-  private val comparingMachine = ComparingMachine(database)
+class DuplicateImagesService(
+  private val comparingMachine: ComparingMachine
+) : DuplicateImagesServiceGrpcKt.DuplicateImagesServiceCoroutineImplBase() {
 
   override suspend fun addImageWithCheck(request: AddImageRequest): AddImageResponse =
     runCatching { comparingMachine.addImageWithCheckSuspend(request) }.getOrElse { throwable ->

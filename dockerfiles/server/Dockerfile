@@ -9,4 +9,5 @@ RUN gradle check jar --console=plain --no-daemon
 FROM openjdk:latest
 COPY --from=builder /working/build/libs/runServer.jar runServer.jar
 
-CMD java -jar runServer.jar
+# exec form: java is PID 1 and gets SIGTERM (graceful shutdown)
+CMD ["java", "-jar", "runServer.jar"]

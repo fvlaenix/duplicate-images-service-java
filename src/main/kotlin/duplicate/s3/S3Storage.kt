@@ -7,6 +7,7 @@ import com.amazonaws.services.s3.AmazonS3
 import com.amazonaws.services.s3.AmazonS3ClientBuilder
 import com.amazonaws.services.s3.model.ObjectMetadata
 import com.amazonaws.services.s3.model.S3Object
+import duplicate.config.S3Config
 import duplicate.utils.ImageUtils
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
@@ -17,33 +18,25 @@ import java.util.*
 import java.util.logging.Level
 import java.util.logging.Logger
 import javax.imageio.ImageIO
-import kotlin.io.path.Path
-import kotlin.io.path.inputStream
-import kotlin.io.path.notExists
 
 /**
  * Class for managing image storage in S3
  */
-class S3Storage private constructor(s3Properties: Properties) {
+class S3Storage private constructor(s3Config: S3Config) : AutoCloseable {
   private val logger = Logger.getLogger(S3Storage::class.java.name)
 
   private val s3Client: AmazonS3
   private val bucketName: String
 
   init {
-    // Initialize S3 client
-    val accessKey = s3Properties.getProperty("accessKey")
-      ?: throw IllegalStateException("accessKey not found in properties")
-    val secretKey = s3Properties.getProperty("secretKey")
-      ?: throw IllegalStateException("secretKey not found in properties")
-    val region = s3Properties.getProperty("region")
-      ?: throw IllegalStateException("region not found in properties")
-    bucketName = s3Properties.getProperty("bucketName")
-      ?: throw IllegalStateException("bucketName not found in properties")
+    bucketName = s3Config.bucketName
+    val accessKey = s3Config.accessKey
+    val secretKey = s3Config.secretKey
+    val region = s3Config.region
 
     // Check if custom endpoint is specified (for testing)
-    val endpoint = s3Properties.getProperty("endpoint")
-    val pathStyleAccess = s3Properties.getProperty("pathStyleAccess")?.toBoolean() ?: false
+    val endpoint = s3Config.endpoint
+    val pathStyleAccess = s3Config.pathStyleAccess
 
     // Create S3 client
     s3Client = if (endpoint != null) {
@@ -175,20 +168,17 @@ class S3Storage private constructor(s3Properties: Properties) {
     return bucketName
   }
 
+  /** Releases the connections of the S3 client. */
+  override fun close() {
+    s3Client.shutdown()
+  }
+
   companion object {
-    private val ENV_PROPERTIES = System.getenv("PATH_TO_S3_PROPERTIES")?.let {
-      val path = Path(it)
-      if (path.notExists()) {
-        throw IllegalStateException("Path should be accessible: $path")
-      }
-      Properties().apply { load(path.inputStream()) }
-    }
+    /** Creates the storage from the configuration read in `main`. The caller owns it and should [close] it. */
+    fun create(config: S3Config): S3Storage = S3Storage(config)
 
-    // Single instance of S3Storage
+    // The instance below is used by tests only, in production the storage is created from ServiceConfig
     private var instance: S3Storage? = null
-
-    // Whether to use testing mode
-    private var testingMode = false
     private var testProperties: Properties? = null
 
     /**
@@ -197,9 +187,9 @@ class S3Storage private constructor(s3Properties: Properties) {
      */
     @Synchronized
     fun setTestingMode(properties: Properties) {
-      testingMode = true
       testProperties = properties
       // Reset instance to ensure it's recreated with test properties
+      instance?.close()
       instance = null
     }
 
@@ -209,36 +199,21 @@ class S3Storage private constructor(s3Properties: Properties) {
      */
     @Synchronized
     fun resetTestingMode() {
-      testingMode = false
       testProperties = null
+      instance?.close()
       instance = null
     }
 
     /**
-     * Creates or returns the singleton instance
+     * Returns the singleton instance of the testing mode, see [setTestingMode]
      */
     @Synchronized
     fun getInstance(): S3Storage {
       if (instance == null) {
-        val properties = when {
-          // Use test properties if in testing mode
-          testingMode && testProperties != null -> testProperties!!
-
-          // Use environment properties if available
-          ENV_PROPERTIES != null -> ENV_PROPERTIES
-
-          // Fall back to properties file
-          else -> {
-            val resourceStream = S3Storage::class.java.getResourceAsStream("/s3.properties")
-              ?: throw IllegalStateException("Can't find S3 properties file")
-
-            Properties().apply { load(resourceStream) }
-          }
-        }
-
-        instance = S3Storage(properties)
+        val properties = testProperties
+          ?: throw IllegalStateException("S3Storage singleton is available in testing mode only, use S3Storage.create(config)")
+        instance = S3Storage(S3Config.fromProperties(properties, "test s3 properties"))
       }
-
       return instance!!
     }
 
@@ -246,7 +221,7 @@ class S3Storage private constructor(s3Properties: Properties) {
      * Create a new instance with the given properties (for testing)
      */
     fun createWithProperties(properties: Properties): S3Storage {
-      return S3Storage(properties)
+      return S3Storage(S3Config.fromProperties(properties, "s3 properties"))
     }
   }
 }

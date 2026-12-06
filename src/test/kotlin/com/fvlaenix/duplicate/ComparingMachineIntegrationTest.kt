@@ -60,7 +60,7 @@ class ComparingMachineIntegrationTest {
     )
 
     // Create comparing machine
-    comparingMachine = ComparingMachine(database)
+    comparingMachine = ComparingMachine(database, S3Storage.getInstance())
 
     logger.info("Test setup complete")
   }
@@ -68,6 +68,8 @@ class ComparingMachineIntegrationTest {
   @AfterAll
   fun tearDown() {
     logger.info("Tearing down test environment")
+
+    comparingMachine.close()
 
     // Reset S3Storage testing mode
     S3Storage.resetTestingMode()
@@ -237,6 +239,8 @@ class ComparingMachineIntegrationTest {
       numberInMessage = 1
     })
     assertFalse(existsResponse.isExists, "Image should not exist after failed upload")
+    machine.close()
+    brokenStorage.close()
   }
 
   @Test

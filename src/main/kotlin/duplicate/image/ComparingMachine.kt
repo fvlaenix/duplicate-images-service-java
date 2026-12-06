@@ -3,7 +3,7 @@ package duplicate.image
 import com.fvlaenix.duplicate.protobuf.*
 import com.fvlaenix.duplicate.protobuf.CheckImageResponseImagesInfoKt.checkImageResponseImageInfo
 import com.fvlaenix.image.protobuf.Image
-import duplicate.database.Connector
+import duplicate.config.ComparingConfig
 import duplicate.database.DuplicateInfoConnector
 import duplicate.database.ImageConnector
 import duplicate.database.ImageHashConnector
@@ -20,35 +20,25 @@ import java.util.logging.Level
 import java.util.logging.Logger
 import javax.imageio.IIOException
 import javax.imageio.ImageIO
-import kotlin.io.path.Path
-import kotlin.io.path.inputStream
-import kotlin.io.path.notExists
 
 private val LOGGER: Logger = Logger.getLogger(ComparingMachine::class.java.simpleName)
 
-private val ENV_PROPERTIES = System.getenv("PATH_TO_COMPARING_PROPERTIES")?.let {
-  val path = Path(it)
-  if (path.notExists()) {
-    throw IllegalStateException("Path should be accessible: $path")
-  }
-  Properties().apply { load(path.inputStream()) }
-}
-
-private val RESERVE_PROPERTIES = Connector::class.java.getResourceAsStream("/comparing.properties")?.let {
-  Properties().apply { load(it) }
-}
-
-private val PROPERTIES = ENV_PROPERTIES?.apply { LOGGER.info("Using env properties") }
-  ?: RESERVE_PROPERTIES?.apply { LOGGER.info("Using git properties") }
-  ?: throw IllegalStateException("Can't find env path ${System.getenv("PATH_TO_COMPARING_PROPERTIES")} and local path")
-
-private val WIDTH = PROPERTIES.getProperty("width")?.toInt() ?: throw IllegalStateException("width should exists in properties")
-private val HEIGHT = PROPERTIES.getProperty("height")?.toInt() ?: throw IllegalStateException("height should exists in properties")
-
+/**
+ * Owns the pool of threads for comparing, so it should be [close]d when the service is stopped.
+ */
 class ComparingMachine(
   private val database: Database,
-  private val s3Storage: S3Storage = S3Storage.getInstance()
-) {
+  private val s3Storage: S3Storage,
+  private val config: ComparingConfig = ComparingConfig()
+) : AutoCloseable {
+
+  /** Images bigger than that are scaled down, null means no limit. Can be changed between launches only. */
+  private val maxWidth: Int? get() = config.maxWidth
+  private val maxHeight: Int? get() = config.maxHeight
+
+  /** CPU pool for comparing the pictures. */
+  @OptIn(DelicateCoroutinesApi::class)
+  private val comparingContext = newFixedThreadPoolContext(COMPARING_THREADS, "Comparing machine context")
 
   private val imageConnector = ImageConnector(database)
   private val imageHashConnector = ImageHashConnector(database)
@@ -58,9 +48,7 @@ class ComparingMachine(
   private val groupLocks = GroupLocks()
 
   companion object {
-    // it is const, but you can change it between launches anyway
-    val SIZE_MAX_WIDTH: Int? = if (WIDTH <= 0) null else WIDTH
-    val SIZE_MAX_HEIGHT: Int? = if (HEIGHT <= 0) null else HEIGHT
+    private const val COMPARING_THREADS = 16
 
     /**
      * Max number of candidates being downloaded from S3 (and compared) at the same time,
@@ -68,16 +56,11 @@ class ComparingMachine(
      */
     private const val CANDIDATES_PARALLELISM = 16
 
-    @OptIn(DelicateCoroutinesApi::class)
-    val newThreadContext = newFixedThreadPoolContext(16, "Comparing machine context")
-
     private val candidatesSemaphore = Semaphore(CANDIDATES_PARALLELISM)
+  }
 
-    init {
-      if (SIZE_MAX_WIDTH != null && SIZE_MAX_HEIGHT != null) {
-        throw IllegalStateException("Can't be both max")
-      }
-    }
+  override fun close() {
+    comparingContext.close()
   }
 
   private fun readImage(image: Image): BufferedImage? {
@@ -95,8 +78,8 @@ class ComparingMachine(
       LOGGER.log(Level.SEVERE, "Can't read image with data $fileName")
       return null
     }
-    val maxWidth = SIZE_MAX_WIDTH
-    val maxHeight = SIZE_MAX_HEIGHT
+    val maxWidth = maxWidth
+    val maxHeight = maxHeight
     if (maxWidth != null && bufferedImage.width > maxWidth) {
       LOGGER.log(Level.WARNING, "Can't read image with incompatible size: width needed: $maxWidth. Found: ${bufferedImage.width}")
       return Thumbnails.of(bufferedImage).width(maxWidth).asBufferedImage()
@@ -271,7 +254,7 @@ class ComparingMachine(
             LOGGER.log(Level.WARNING, "Can't load candidate image with id $id (metadata or S3 object is missing), skipping")
             return@withPermit null
           }
-          val checkResult = withContext(newThreadContext) { ComparingPictures.comparePictures(candidate.image, image) }
+          val checkResult = withContext(comparingContext) { ComparingPictures.comparePictures(candidate.image, image) }
             ?: return@withPermit null
           ResultCheck(
             id = candidate.id,
@@ -347,8 +330,8 @@ class ComparingMachine(
 
   fun getImageCompressionSize(): GetCompressionSizeResponse {
     return getCompressionSizeResponse {
-      if (SIZE_MAX_WIDTH != null) this.x = SIZE_MAX_WIDTH
-      if (SIZE_MAX_HEIGHT != null) this.y = SIZE_MAX_HEIGHT
+      maxWidth?.let { this.x = it }
+      maxHeight?.let { this.y = it }
     }
   }
 }

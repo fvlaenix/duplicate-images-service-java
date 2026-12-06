@@ -62,11 +62,12 @@ object Context {
       ComparingPictures.TEST_TOLERANCE = pictureTolerance
       ImageHashConnector.TEST_PIXEL_DISTANCE = pixelTolerance
 
-      val comparingMachine = ComparingMachine(database)
+      val comparingMachine = ComparingMachine(database, S3Storage.getInstance())
 
       return@withDatabaseContext try {
         body(comparingMachine)
       } finally {
+        comparingMachine.close()
         transaction(database) {
           SchemaUtils.drop(ImageTable)
           SchemaUtils.drop(ImageHashTable)

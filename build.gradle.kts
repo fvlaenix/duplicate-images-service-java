@@ -2,11 +2,15 @@ import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import com.google.protobuf.gradle.id
 
 plugins {
-    kotlin("jvm") version "1.9.22"
+    // the compiler and the serialization plugin must have the same version (they were 1.9.22 and 2.0.0)
+    kotlin("jvm") version "2.0.21"
     id("com.github.johnrengelman.shadow") version "8.1.1"
     id("com.google.protobuf") version "0.9.4"
-    kotlin("plugin.serialization") version "2.0.0"
+    kotlin("plugin.serialization") version "2.0.21"
 }
+
+// protoc, protobuf-java and protobuf-kotlin must be the same version: the generated code requires a matching runtime
+val protobufVersion = "3.25.5"
 
 group = "com.fvlaenix"
 version = "1.0-SNAPSHOT"
@@ -17,8 +21,8 @@ repositories {
 
 dependencies {
     implementation("io.grpc:grpc-kotlin-stub:1.4.0")
-    implementation("com.google.protobuf:protobuf-java:3.16.3")
-    implementation("com.google.protobuf:protobuf-kotlin:3.24.4")
+    implementation("com.google.protobuf:protobuf-java:$protobufVersion")
+    implementation("com.google.protobuf:protobuf-kotlin:$protobufVersion")
     runtimeOnly("io.grpc:grpc-netty-shaded:1.59.0")
     implementation("io.grpc:grpc-protobuf:1.59.0")
     implementation("io.grpc:grpc-stub:1.59.0")
@@ -111,7 +115,7 @@ tasks.test {
 
 protobuf {
     protoc {
-        artifact = "com.google.protobuf:protoc:3.24.4"
+        artifact = "com.google.protobuf:protoc:$protobufVersion"
     }
     plugins {
         id("grpc") {

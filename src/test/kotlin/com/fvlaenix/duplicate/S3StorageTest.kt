@@ -125,4 +125,16 @@ class S3StorageTest {
     // Test with seconds timestamp
     assertEquals("2021-04-01", s3Storage.timestampToDateString(1617246000))
   }
+
+  @Test
+  fun `test upload fails when bucket is missing`() {
+    val properties = S3TestUtils.createTestS3Properties().apply { setProperty("bucketName", "missing-bucket-test") }
+    val brokenStorage = S3Storage.createWithProperties(properties)
+    S3TestUtils.getTestS3Client().deleteBucket("missing-bucket-test")
+
+    val image = BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB)
+    val key = brokenStorage.generateS3Key("testGroup", "brokenUpload", 1, "broken.png", 1617246000)
+
+    assertFalse(brokenStorage.uploadImage(key, image, "png"), "Upload to a missing bucket should report failure")
+  }
 }

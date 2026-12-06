@@ -1,7 +1,8 @@
 package duplicate.database
 
-import org.jetbrains.exposed.dao.LongIdTable
+import org.jetbrains.exposed.dao.id.LongIdTable
 import org.jetbrains.exposed.sql.*
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
 import org.jetbrains.exposed.sql.transactions.transaction
 
 /**
@@ -91,7 +92,7 @@ class ImageConnector(private val database: Database) {
    * Gets the total number of images in the database
    */
   fun getTotalImagesCount(): Int = withConnect {
-    ImageTable.selectAll().count()
+    ImageTable.selectAll().count().toInt()
   }
 
   /**
@@ -101,7 +102,7 @@ class ImageConnector(private val database: Database) {
     ImageTable.slice(ImageTable.id)
       .selectAll()
       .orderBy(ImageTable.id to SortOrder.ASC)
-      .limit(limit, offset)
+      .limit(limit, offset.toLong())
       .map { it[ImageTable.id].value }
   }
 

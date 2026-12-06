@@ -11,6 +11,7 @@ plugins {
 
 // protoc, protobuf-java and protobuf-kotlin must be the same version: the generated code requires a matching runtime
 val protobufVersion = "3.25.5"
+val exposedVersion = "0.50.1"
 
 group = "com.fvlaenix"
 version = "1.0-SNAPSHOT"
@@ -33,9 +34,11 @@ dependencies {
     implementation("org.slf4j:slf4j-simple:2.0.9")
 
     implementation("org.jsoup:jsoup:1.15.3")
-    implementation("mysql:mysql-connector-java:8.0.30")
-    implementation("com.h2database:h2:1.4.199")
-    implementation("org.jetbrains.exposed:exposed:0.17.14")
+    implementation("com.mysql:mysql-connector-j:8.3.0")
+    implementation("com.h2database:h2:2.2.224")
+    implementation("org.jetbrains.exposed:exposed-core:$exposedVersion")
+    implementation("org.jetbrains.exposed:exposed-dao:$exposedVersion")
+    implementation("org.jetbrains.exposed:exposed-jdbc:$exposedVersion")
 
     implementation("com.amazonaws:aws-java-sdk-s3:1.12.647")
 

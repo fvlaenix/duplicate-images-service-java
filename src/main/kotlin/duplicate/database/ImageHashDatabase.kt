@@ -5,6 +5,7 @@ import duplicate.utils.ImageUtils.getGray
 import duplicate.utils.IndicesUtils
 import net.coobird.thumbnailator.Thumbnails
 import org.jetbrains.exposed.sql.*
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
 import org.jetbrains.exposed.sql.transactions.transaction
 import java.awt.image.BufferedImage
 
@@ -22,7 +23,8 @@ data class ImageHash(
 )
 
 object ImageHashTable : Table() {
-  val id = long("id").primaryKey()
+  val id = long("id")
+  override val primaryKey = PrimaryKey(id)
   val group = varchar("group", 40)
   val timestamp = long("timestamp")
   val height = integer("height")

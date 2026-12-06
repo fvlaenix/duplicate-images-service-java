@@ -82,6 +82,27 @@ kotlin {
     jvmToolchain(11)
 }
 
+// QUEEMPORIUM-21: research benchmark of the duplicate search (see doc/duplicate-search-research.md).
+// A separate source set: it is not a part of `test`, `check` or `build` and is not packed into the jars.
+// Run: ./gradlew duplicateBench -PbenchArgs="quality scale --sizes=10000,100000"
+sourceSets {
+    create("bench") {
+        compileClasspath += sourceSets.main.get().output
+        runtimeClasspath += sourceSets.main.get().output
+    }
+}
+configurations["benchImplementation"].extendsFrom(configurations.implementation.get())
+configurations["benchRuntimeOnly"].extendsFrom(configurations.runtimeOnly.get())
+
+tasks.register<JavaExec>("duplicateBench") {
+    group = "research"
+    description = "Synthetic benchmark of the duplicate search algorithms (doc/duplicate-search-research.md)"
+    classpath = sourceSets["bench"].runtimeClasspath
+    mainClass.set("bench.DuplicateBenchKt")
+    maxHeapSize = "12g"
+    args((project.findProperty("benchArgs") as String? ?: "quality scale").split(" ").filter { it.isNotBlank() })
+}
+
 task<JavaExec>("runServer") {
     classpath = sourceSets.main.get().runtimeClasspath
     mainClass.set("RunServerKt")

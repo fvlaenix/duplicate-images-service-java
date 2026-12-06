@@ -1,0 +1,49 @@
+name: CI
+
+# Build and tests for pull requests. This workflow never publishes anything and uses no secrets;
+# the Docker images are published only by docker-image.yml on push to master.
+on:
+  pull_request:
+    branches: [ "master" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      # Same Java version as docker-image.yml. build.gradle.kts requests jvmToolchain(11);
+      # Gradle resolves it from the runner's preinstalled JDKs or via the foojay resolver in settings.gradle.kts.
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      # Tests use Testcontainers + LocalStack (S3); Docker is available on ubuntu-latest.
+      - name: Build and test
+        run: ./gradlew build check --console=plain --no-daemon
+
+      - name: Upload test reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            build/reports/tests/test/**
+            build/test-results/test/**
+          if-no-files-found: ignore
+          retention-days: 7

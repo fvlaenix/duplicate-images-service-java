@@ -33,19 +33,37 @@ data class DatabaseConfig(
   val user: String,
   val password: String,
   val maximumPoolSize: Int = DEFAULT_MAXIMUM_POOL_SIZE,
-  val connectionTimeoutMs: Long = DEFAULT_CONNECTION_TIMEOUT_MS
+  val connectionTimeoutMs: Long = DEFAULT_CONNECTION_TIMEOUT_MS,
+  val maxLifetimeMs: Long = DEFAULT_MAX_LIFETIME_MS,
+  val keepaliveTimeMs: Long = DEFAULT_KEEPALIVE_TIME_MS,
+  val validationTimeoutMs: Long = DEFAULT_VALIDATION_TIMEOUT_MS
 ) {
   init {
     if (maximumPoolSize < 1) throw ConfigException("Database maximumPoolSize should be positive, got $maximumPoolSize")
     if (connectionTimeoutMs < 250) throw ConfigException("Database connectionTimeoutMs should be at least 250, got $connectionTimeoutMs")
+    // 0 means "no limit" for maxLifetime and "no keepalive" for keepaliveTime; the lower bounds are HikariCP's own
+    if (maxLifetimeMs != 0L && maxLifetimeMs < 30_000) throw ConfigException("Database maxLifetimeMs should be 0 or at least 30000, got $maxLifetimeMs")
+    if (keepaliveTimeMs != 0L && keepaliveTimeMs < 10_000) throw ConfigException("Database keepaliveTimeMs should be 0 or at least 10000, got $keepaliveTimeMs")
+    if (maxLifetimeMs != 0L && keepaliveTimeMs >= maxLifetimeMs) {
+      throw ConfigException("Database keepaliveTimeMs ($keepaliveTimeMs) should be less than maxLifetimeMs ($maxLifetimeMs)")
+    }
+    if (validationTimeoutMs < 250) throw ConfigException("Database validationTimeoutMs should be at least 250, got $validationTimeoutMs")
   }
 
   override fun toString(): String = "DatabaseConfig(url=$url, driver=$driver, user=$user, password=***, " +
-    "maximumPoolSize=$maximumPoolSize, connectionTimeoutMs=$connectionTimeoutMs)"
+    "maximumPoolSize=$maximumPoolSize, connectionTimeoutMs=$connectionTimeoutMs, maxLifetimeMs=$maxLifetimeMs, keepaliveTimeMs=$keepaliveTimeMs, " +
+    "validationTimeoutMs=$validationTimeoutMs)"
 
   companion object {
     const val DEFAULT_MAXIMUM_POOL_SIZE = 10
     const val DEFAULT_CONNECTION_TIMEOUT_MS = 30_000L
+
+    /** Connections are recycled every 10 minutes, well before an idle TCP connection can be dropped by the network. */
+    const val DEFAULT_MAX_LIFETIME_MS = 600_000L
+
+    /** An idle connection is pinged every 3 minutes, so the network never sees it idle for long. */
+    const val DEFAULT_KEEPALIVE_TIME_MS = 180_000L
+    const val DEFAULT_VALIDATION_TIMEOUT_MS = 5_000L
 
     fun fromProperties(properties: Properties, source: String) = DatabaseConfig(
       url = properties.required("url", source),
@@ -53,7 +71,10 @@ data class DatabaseConfig(
       user = properties.required("user", source),
       password = properties.required("password", source),
       maximumPoolSize = properties.optionalInt("maximumPoolSize", source) ?: DEFAULT_MAXIMUM_POOL_SIZE,
-      connectionTimeoutMs = properties.optionalLong("connectionTimeoutMs", source) ?: DEFAULT_CONNECTION_TIMEOUT_MS
+      connectionTimeoutMs = properties.optionalLong("connectionTimeoutMs", source) ?: DEFAULT_CONNECTION_TIMEOUT_MS,
+      maxLifetimeMs = properties.optionalLong("maxLifetimeMs", source) ?: DEFAULT_MAX_LIFETIME_MS,
+      keepaliveTimeMs = properties.optionalLong("keepaliveTimeMs", source) ?: DEFAULT_KEEPALIVE_TIME_MS,
+      validationTimeoutMs = properties.optionalLong("validationTimeoutMs", source) ?: DEFAULT_VALIDATION_TIMEOUT_MS
     )
   }
 }

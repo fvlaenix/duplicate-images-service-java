@@ -26,6 +26,9 @@ class DatabaseConnection(config: DatabaseConfig, meterRegistry: MeterRegistry? =
     password = config.password
     maximumPoolSize = config.maximumPoolSize
     connectionTimeout = config.connectionTimeoutMs
+    maxLifetime = config.maxLifetimeMs
+    keepaliveTime = config.keepaliveTimeMs
+    validationTimeout = minOf(config.validationTimeoutMs, config.connectionTimeoutMs) // HikariCP requires it not to exceed connectionTimeout
     if (meterRegistry != null) metricsTrackerFactory = MicrometerMetricsTrackerFactory(meterRegistry)
   })
 

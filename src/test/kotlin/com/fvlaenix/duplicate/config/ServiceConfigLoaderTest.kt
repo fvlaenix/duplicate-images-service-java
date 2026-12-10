@@ -2,6 +2,7 @@ package com.fvlaenix.duplicate.config
 
 import duplicate.config.ComparingConfig
 import duplicate.config.ConfigException
+import duplicate.config.DatabaseConfig
 import duplicate.config.ServerConfig
 import duplicate.config.ServiceConfigLoader
 import org.junit.jupiter.api.Test
@@ -60,6 +61,32 @@ class ServiceConfigLoaderTest {
 
     assertEquals(50055, config.server.port)
     assertEquals(10, config.database.maximumPoolSize)
+    assertEquals(600_000, config.database.maxLifetimeMs)
+    assertEquals(180_000, config.database.keepaliveTimeMs)
+    assertEquals(5_000, config.database.validationTimeoutMs)
+  }
+
+  @Test
+  fun `pool lifetime settings are read from database properties`(@TempDir dir: Path) {
+    val dbFile = dir.resolve("db.properties").also {
+      it.writeText(database + "\nmaxLifetimeMs=120000\nkeepaliveTimeMs=60000\nvalidationTimeoutMs=2000")
+    }
+    val config = ServiceConfigLoader.load(mapOf(ServiceConfigLoader.DATABASE_PATH_VARIABLE to dbFile.toString()), allResources)
+
+    assertEquals(120_000, config.database.maxLifetimeMs)
+    assertEquals(60_000, config.database.keepaliveTimeMs)
+    assertEquals(2_000, config.database.validationTimeoutMs)
+  }
+
+  @Test
+  fun `inconsistent pool lifetime settings are rejected`() {
+    fun db(maxLifetimeMs: Long = 600_000, keepaliveTimeMs: Long = 180_000, validationTimeoutMs: Long = 5_000) =
+      DatabaseConfig("u", "d", "user", "pw", maxLifetimeMs = maxLifetimeMs, keepaliveTimeMs = keepaliveTimeMs, validationTimeoutMs = validationTimeoutMs)
+    assertFailsWith<ConfigException> { db(keepaliveTimeMs = 600_000) }
+    assertFailsWith<ConfigException> { db(maxLifetimeMs = 1_000, keepaliveTimeMs = 0) }
+    assertFailsWith<ConfigException> { db(keepaliveTimeMs = 5) }
+    assertFailsWith<ConfigException> { db(validationTimeoutMs = 100) }
+    db(maxLifetimeMs = 0, keepaliveTimeMs = 0) // both disabled is fine
   }
 
   @Test

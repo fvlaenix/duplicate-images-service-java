@@ -25,6 +25,9 @@ Every part is a Java `.properties` file. It is searched in this order:
 | `user`, `password`    | yes      |         |                                                   |
 | `maximumPoolSize`     | no       | 10      | max connections in the HikariCP pool              |
 | `connectionTimeoutMs` | no       | 30000   | how long to wait for a free connection            |
+| `maxLifetimeMs`       | no       | 600000  | a connection is recycled after this time; `0` = never, otherwise at least 30000 |
+| `keepaliveTimeMs`     | no       | 180000  | an idle connection is pinged this often so the network does not drop it; `0` = off, otherwise at least 10000 and less than `maxLifetimeMs` |
+| `validationTimeoutMs` | no       | 5000    | how long a liveness check of a connection may take; at least 250 (capped by `connectionTimeoutMs`) |
 
 ## comparing
 

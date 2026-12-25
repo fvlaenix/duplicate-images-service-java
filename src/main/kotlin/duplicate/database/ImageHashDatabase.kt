@@ -65,6 +65,7 @@ class ImageHashConnector(
   companion object {
     var TEST_PIXEL_DISTANCE: Int? = null
     private const val PIXEL_DISTANCE = 24
+    private const val HASH_READ_BATCH = 1000
     val REAL_PIXEL_DISTANCE
       get() = TEST_PIXEL_DISTANCE ?: PIXEL_DISTANCE
   }
@@ -77,6 +78,14 @@ class ImageHashConnector(
 
   data class ReturnResultAddAndCheck(val similarIds: List<Long>, val isAdded: Boolean)
 
+  /**
+   * Ids of the images of the same group and size, older than [timestamp], whose 8x8 hash differs from [imageHash] by at
+   * most [pixelDistance] in every one of the 64 values.
+   *
+   * Only the first group of columns is checked by the database: one scan costs O(rows in the group), so scanning again
+   * for each of the other groups made images with many look-alikes up to 8 times slower. The hashes of the rows that
+   * survive are read by primary key and compared here instead.
+   */
   private fun Transaction.selectSimilarImageConnected(
     group: String,
     timestamp: Long,
@@ -85,46 +94,27 @@ class ImageHashConnector(
     imageHash: List<List<Int>>,
     pixelDistance: Int = REAL_PIXEL_DISTANCE
   ): List<Long> {
-    fun getRequest(columnGroup: List<ImageHashTable.HashInfo>): List<Long> {
-      return ImageHashTable.select {
+    val ids = ImageHashTable.slice(ImageHashTable.id).select {
+      ImageHashTable.columnGroups[0].fold(
         (ImageHashTable.height eq height)
           .and(ImageHashTable.width eq width)
           .and(ImageHashTable.group eq group)
           .and(ImageHashTable.timestamp less timestamp)
-          .let {
-            var accumulator = it
-
-            columnGroup.forEach { columnInfo ->
-              val hash = imageHash[columnInfo.width][columnInfo.height]
-              accumulator = accumulator.and(
-                (columnInfo.hashColumn lessEq hash + pixelDistance) and (columnInfo.hashColumn greaterEq hash - pixelDistance)
-              )
-            }
-
-            accumulator
-          }
-      }.map { it[ImageHashTable.id] }
-    }
-
-    var currentIds = getRequest(ImageHashTable.columnGroups[0]).toSet()
-    (1 until ImageHashTable.columnGroups.size).forEach { columnGroupIndex ->
-      if (currentIds.isEmpty()) return emptyList()
-      if (currentIds.size < 10) {
-        val imageInfos = currentIds.mapNotNull { getById(it) }
-        return imageInfos.filter { imageInfo ->
-          if (imageInfo.group != group) return@filter false
-          if (imageInfo.height != height) return@filter false
-          if (imageInfo.width != width) return@filter false
-          if (imageInfo.timestamp >= timestamp) return@filter false
-          if (HashUtils.distance(imageHash, imageInfo.hash) > pixelDistance) return@filter false
-          return@filter true
-        }.map { it.id }
+      ) { condition, columnInfo ->
+        val hash = imageHash[columnInfo.width][columnInfo.height]
+        condition.and(
+          (columnInfo.hashColumn lessEq hash + pixelDistance) and (columnInfo.hashColumn greaterEq hash - pixelDistance)
+        )
       }
-      val columnGroup = ImageHashTable.columnGroups[columnGroupIndex]
-      currentIds = currentIds.intersect(getRequest(columnGroup).toSet())
-    }
+    }.map { it[ImageHashTable.id] }
 
-    return currentIds.toList()
+    return ids.chunked(HASH_READ_BATCH).flatMap { batch ->
+      val similar = ImageHashTable.select { ImageHashTable.id inList batch }
+        .map { get(it) }
+        .filter { HashUtils.distance(imageHash, it.hash) <= pixelDistance }
+        .mapTo(HashSet()) { it.id }
+      batch.filter { it in similar }
+    }
   }
 
   private fun Transaction.isExists(id: Long): Boolean =
